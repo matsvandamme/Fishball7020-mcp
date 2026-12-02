@@ -34,16 +34,23 @@ Format = Annotated[
 
 server = MCPServer(
     name="fishball_sdr_mcp",
-    version="0.1.0",
+    version="0.2.0",
     instructions=(
-        "Controls a Fishball7020 / PlutoSky SDR (Zynq-7020 + AD9361) over libiio.\n\n"
+        "Controls a Fishball7020 / PlutoSky SDR (Zynq-7020 + AD9361) over libiio: "
+        "a PlutoSky R1 or a PlutoSky R2, whichever SDR_MCP_URI points at. The "
+        "tools are the same for both; sdr_get_status says which board answered, "
+        "and sdr_find_board lists every board on the network when there are two. "
+        "The boards differ where it can hurt: the R2's header pins are 1.8 V "
+        "(the R1's 3.3 V), and the R2's transmit power is unmeasured and assumed "
+        "higher than the R1's.\n\n"
         "Start with sdr_get_status to see how the radio is configured, including "
         "whether the FPGA channel filter is engaged. Use sdr_spectrum to see what is "
         "on the air and sdr_scan_band to find signals across a range.\n\n"
         + ("TRANSMITTING IS ENABLED on this server. Before transmitting, run "
            "sdr_check_rf_setup unless you already know how the board is cabled: it "
            "reports what the ports appear to be attached to, and says plainly what "
-           "it cannot determine. This board reaches about +19 dBm and covers the FM "
+           "it cannot determine. An R1 reaches about +19 dBm (an estimate; an R2 has none, "
+           "and taken as up to +26.5 dBm) and both cover the FM "
            "broadcast band, where transmitting without a licence is illegal, so the "
            "operator is responsible for what leaves the antenna port. A safety "
            "gate refuses tones, IQ files and waveforms outside the EU licence-free "
@@ -164,15 +171,28 @@ def fail(exc: BaseException) -> str:
 def _gate(what: str, low_hz: float, high_hz: float, tx_gain_db: float,
           scale: float, override_reason: str | None,
           force: bool) -> txgate.Decision:
-    """Band, power and override check, before the radio is touched."""
+    """Band, power and override check, before anything on the radio is changed.
+
+    It does ask the board which board it is - a read of the context, nothing
+    more - because the power a setting produces is not the same on an R1 and
+    an R2, and a gate that assumed the quieter board would pass transmits it
+    should refuse.
+    """
+    board = radio().board()
     decision = txgate.check(what, low_hz, high_hz, tx_gain_db, scale,
-                            override_reason, force)
-    log(decision.log_line)
+                            override_reason, force,
+                            full_scale_dbm=board.full_scale_dbm,
+                            power_label=board.power_label)
+    log(f"{decision.log_line} [{board.name}]")
     return decision
 
 
 def _gate_note(decision: txgate.Decision, md: str) -> str:
-    return md + (f"\n\n> **Safety gate:** {decision.message}" if decision.message else "")
+    md += f"\n\n> **Safety gate:** {decision.message}" if decision.message else ""
+    board = radio().board()
+    if not board.has_own_estimate and board.caveat:
+        md += f"\n\n> **{board.name}:** {board.caveat}"
+    return md
 
 
 # ---------------------------------------------------------------------------
@@ -228,9 +248,11 @@ def sdr_tx_chain_state(response_format: Format = "markdown") -> str:
                 continue
         lo_running = powerdown in {"0", "0.0"}
         emitting = lo_running and ensm in {"fdd", "tx", "pinctrl", "pinctrl_fdd_indep"}
+        latch = r.tx_latch()
         payload = {"ensm_mode": ensm, "tx_lo_powerdown": powerdown,
                    "tx_lo_running": lo_running, "tx_attenuation_db": atten,
-                   "dds_channels_emitting": dds_live, "emitting": emitting}
+                   "dds_channels_emitting": dds_live, "emitting": emitting,
+                   "firmware_tx_disable_latch": latch}
         verdict = ("**The transmit chain is live.** The synthesiser is running and the "
                    "ENSM enables TX, so the port emits LO leakage even with no data. "
                    "Call `sdr_tx_disable` to silence it."
@@ -242,6 +264,10 @@ def sdr_tx_chain_state(response_format: Format = "markdown") -> str:
                 ("TX0 attenuation", f"{atten[0]} dB"),
                 ("TX1 attenuation", f"{atten[1]} dB"),
                 ("DDS tones emitting", ", ".join(dds_live) if dds_live else "none")]
+        if latch is not None:
+            rows.append(("Firmware transmit lockout",
+                         "**set** - the board refuses to raise TX output until it "
+                         "is cleared on the board" if latch else "clear"))
         return formatting.render(
             payload, "## Transmit chain\n\n" + formatting.table(rows) + "\n\n" + verdict,
             response_format)
@@ -421,7 +447,9 @@ def sdr_configure_rx(
         "made with STOCK_RX_FILTER=1, filter channel 0 only: channel 1 goes straight "
         "to cpack and is then sampled at one eighth the rate with no anti-alias "
         "filter of its own, so engaging this aliases RX2 by about 70 dB. Devkit "
-        "builds since patch 0021 - the default - filter both channels.\n\n"
+        "builds since patch 0021 - the default - filter both channels, and so do "
+        "the released images: R1 v2.x and R2 v0.1 onward (measured on both "
+        "boards).\n\n"
         "NOTHING ON THE RADIO REPORTS WHICH OF THE TWO IS LOADED. The wiring is inside the bitstream and no IIO attribute exposes it, so sdr_get_status cannot answer this and neither can this tool - fpga_filter_engaged is the runtime mux state, not the channel count. Ask the operator, or have them run `./devkit verify --target factory`, which reads it out of the built block design. When you cannot establish it, say so and state which firmware you assumed rather than presenting an RX2 result as unconditional.\n\n"
         "The devkit's optional channelizer patch swaps the decimator's coefficients "
         "for a sharp 321-tap FIR; the tool is the same either way.\n\n"
@@ -463,11 +491,20 @@ def sdr_set_fpga_filter(
         "them to JP5 pins 7/9/11/13 instead, at no analog cost - useful as a master "
         "clock, frame marker or sync line for hardware that must stay aligned with the "
         "transmitted waveform.\n\n"
+        "THE PIN NUMBERS ARE THE SAME ON BOTH BOARDS; THE VOLTAGE IS NOT. On a "
+        "PlutoSky R1 the four pins are 3.3 V. On a PlutoSky R2 they are 1.8 V, on a "
+        "longer header whose pin 1 is 5 V, and its ground pins are different. The "
+        "reply names the board that answered and gives its nets, balls, voltage and "
+        "ground pins - quote those, never the other board's. The outputs are tested "
+        "on the R1 and untested on the R2.\n\n"
         "Enabling it changes nothing on its own: the pins only move while a TX buffer "
         "is streaming, and what they do is whatever pattern is in the low nibble of "
         "the samples being sent. The nibble must be OR-ed in LAST, after any scaling, "
         "or the scaling overwrites it. With the feature off the same pins are ordinary "
-        "Linux GPIO (978-981).\n\n"
+        "Linux GPIO: gpiochip0 lines 72-75, named sample_gpio0..3. Their sysfs "
+        "numbers depend on the kernel (584-587 on the 6.12 kernel of current "
+        "releases, 978-981 on the 5.15 factory kernel); the reply gives the ones "
+        "for the kernel that is running.\n\n"
         "Needs firmware built from the devkit with patches 0006/0007; older builds have "
         "no such attribute and the tool says so."),
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
@@ -482,18 +519,31 @@ def sdr_sample_gpio(
 ) -> str:
     try:
         result = radio().sample_gpio(enable)
-        rows = [("State", "**routing sample bits**" if result["enabled"]
-                 else "ordinary GPIO (feature off)")]
+        board = radio().board()
+        rows = [("Board", f"**{result['board']}**"),
+                ("State", "**routing sample bits**" if result["enabled"]
+                 else "ordinary GPIO (feature off)"),
+                ("Pin voltage", f"**{result['header_volts']:g} V**"),
+                ("Header", result["header"]),
+                ("Ground", f"JP5 pin {board.grounds}")]
         for name, p in result["pins"].items():
+            sysfs = (f"sysfs gpio {p['linux_gpio']}" if p["linux_gpio"] is not None
+                     else "sysfs number unknown for this kernel")
             rows.append((name, f"{p['header_net']} · JP5 pin {p['jp5_pin']} · "
-                               f"ball {p['fpga_ball']} · gpio {p['linux_gpio']}"))
+                               f"ball {p['fpga_ball']} · {p['gpio_line']} · {sysfs}"))
         note = ("\n\n> The pins carry the low nibble of channel 0's I samples, one "
                 "nibble per sample, and only while a buffer is streaming. Maximum "
-                "toggle rate is half the sample rate. Ground a probe on JP5 pin 2 "
-                "or 20."
+                f"toggle rate is half the sample rate. Ground a probe on JP5 pin "
+                f"{board.grounds}."
                 if result["enabled"] else
                 "\n\n> With this off the four pins are plain Linux GPIO and the "
                 "transmit path is untouched.")
+        if board.key == "r2":
+            note += ("\n\n> **PlutoSky R2:** these outputs have not been tested on "
+                     "an R2. They are 1.8 V; pin 1 of this header is 5 V. Do not "
+                     "connect a harness or a probe set up for an R1's 3.3 V pins.")
+        elif board.key == "unknown":
+            note += f"\n\n> **{board.caveat}**"
         return formatting.render(result, "## Sample-locked GPIO\n\n"
                                  + formatting.table(rows) + note, response_format)
     except Exception as exc:
@@ -547,7 +597,10 @@ def sdr_sample_gpio_clock(
         return "ERROR: " + errors.tx_gate_message("drive the sample-locked GPIO clock")
     try:
         r = radio().sample_gpio_pattern(divider, frame_every, buffer_samples)
-        rows = [("Sample rate", formatting.hz(r["sample_rate_hz"])),
+        board = radio().board()
+        r["board"], r["header_volts"] = board.name, board.header_volts
+        rows = [("Board", f"{board.name}, pins at {board.header_volts:g} V"),
+                ("Sample rate", formatting.hz(r["sample_rate_hz"])),
                 ("Pin 0 (JP5 7)", f"{formatting.hz(r['clock_hz'])} square wave"),
                 ("Pin 1 (JP5 9)", formatting.hz(r["frame_hz"]) + " frame marker"
                  if r["frame_hz"] else "not driven"),
@@ -555,10 +608,13 @@ def sdr_sample_gpio_clock(
                 ("TX attenuation", f"{r['tx_attenuation_db']} dB (maximum)")]
         return formatting.render(
             r, "## Sample-locked GPIO clock\n\n" + formatting.table(rows)
-            + "\n\n> Running until `sdr_tx_disable`. Ground a probe on JP5 pin 2 "
-              "or 20. Nothing meaningful is on the RF port: the pattern lives in "
-              "bits the DAC discards and the transmitter is at maximum "
-              "attenuation.", response_format)
+            + f"\n\n> Running until `sdr_tx_disable`. Ground a probe on JP5 pin "
+              f"{board.grounds}. Nothing meaningful is on the RF port: the pattern "
+              "lives in bits the DAC discards and the transmitter is at maximum "
+              "attenuation."
+            + ("\n\n> **PlutoSky R2:** untested on this board. The pins are 1.8 V "
+               "and pin 1 of the header is 5 V." if board.key == "r2" else ""),
+            response_format)
     except Exception as exc:
         return fail(exc)
 
@@ -567,14 +623,17 @@ def sdr_sample_gpio_clock(
     name="sdr_find_board",
     title="Find the board when the default address does not answer",
     description=(
-        "Look for a Fishball7020 on the usual addresses and report what to set "
+        "Look for PlutoSky boards - R1 or R2 - and report what to set "
         "SDR_MCP_URI to.\n\n"
-        "The server defaults to ip:fishball.local, the name the board announces. A "
-        "board on Ethernet with DHCP is somewhere else entirely, and the only symptom "
-        "is a connection error with no hint about where to look. This tries the USB "
-        "address, fishball.local, pluto.local, and any address already in the "
-        "host's ARP table, and "
-        "reports which of them actually answers IIOD."),
+        "The server defaults to ip:fishball.local, the name a board announces until "
+        "it is renamed. A renamed board, or a second board, is somewhere else, and "
+        "the only symptom is a connection error with no hint about where to look. "
+        "This asks the network who announces an IIO service, tries the USB address "
+        "and the usual names (fishball, fishball-r1, fishball-r2, pluto) and any "
+        "address already in the host's ARP table, and reports each board that "
+        "answers once: which board it is, its firmware, and every address that "
+        "reaches it. The USB address 192.168.2.1 is the same on every board, so "
+        "with two boards on USB it cannot tell them apart; prefer a name."),
     annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                 idempotentHint=True, openWorldHint=True),
 )
@@ -584,18 +643,29 @@ def sdr_find_board(response_format: Format = "markdown") -> str:
         found = radio_module.find_boards()
         if not found:
             body = ("## No board found\n\n"
-                    "Tried the USB gadget address, `fishball.local`, `pluto.local`, and the host's ARP "
+                    "Asked the network for IIO services, and tried the USB gadget "
+                    "address, `fishball.local`, `fishball-r1.local`, "
+                    "`fishball-r2.local`, `pluto.local` and the host's ARP "
                     "neighbours. Check that the board is powered, that its USB or "
                     "Ethernet cable is connected, and that it has finished booting "
                     "(about 30 seconds). If it is on a network this host cannot see, "
                     "set `SDR_MCP_URI=ip:<address>` in the server's environment.")
             return formatting.render({"boards": []}, body, response_format)
-        rows = [(b["uri"], f"{b.get('hw_model', 'responded to IIOD')}"
-                           f"{'  ← currently in use' if b['current'] else ''}")
-                for b in found]
-        body = ("## Boards found\n\n" + formatting.table(rows)
-                + "\n\n> Set `SDR_MCP_URI` in the server's environment to use a "
-                  "different one; it is read at startup.")
+        lines = ["## Boards found", "",
+                 "| Set SDR_MCP_URI to | Board | Firmware | Also reachable at |",
+                 "|---|---|---|---|"]
+        for b in found:
+            lines.append(
+                f"| `{b['uri']}`{' ← in use' if b['current'] else ''} "
+                f"| **{b['board']}** ({b['hw_model']}) | {b['fw_version']} "
+                f"| {', '.join(f'`{u}`' for u in b['also_at']) or '-'} |")
+        body = ("\n".join(lines)
+                + "\n\n> `SDR_MCP_URI` is read when the server starts: set it in "
+                  "the server's environment and restart the client to change "
+                  "boards. One server talks to one board."
+                + ("\n\n> None of these is the board this server is set to use "
+                   f"(`{radio_module._env_uri()}`)."
+                   if not any(b["current"] for b in found) else ""))
         return formatting.render({"boards": found}, body, response_format)
     except Exception as exc:
         return fail(exc)
@@ -878,8 +948,9 @@ def _to_dac(iq: list[complex], scale: float) -> tuple[list[int], dict]:
         "and whether a low-power probe finds its way back - and say plainly what "
         "that does and does not establish.\n\n"
         f"The probe transmits briefly at {PROBE_ATTEN_DB:.0f} dB attenuation - about "
-        "-41 dBm at the port on a PA board, 44 dB under what the receive port "
-        "survives and negligible off an antenna - on the RECEIVE LO frequency, so "
+        "-41 dBm at the port on an R1 with its PA, 44 dB under what the receive "
+        "port survives and negligible off an antenna; an R2's output is unmeasured "
+        "and taken as up to 7.5 dB more - on the RECEIVE LO frequency, so "
         "the band restriction applies. Set probe=false to stay entirely passive; "
         "with SDR_MCP_ALLOW_TX=0 it stays passive regardless."),
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
@@ -928,7 +999,12 @@ def sdr_check_rf_setup(
         # the bare leak overlap, so a return between the two is reported as
         # uncertain rather than guessed. A bare cable (no pad) - the case that
         # destroys receivers - returns ~20 dB more and is never ambiguous.
-        leak_ceiling = 48.0 if r.rx_lo() >= 3e9 else 42.0
+        # Those numbers are the R1's. The R2's own leak is unmeasured, and its
+        # TX->RX loop has about 7.5 dB more gain, so its ceiling is raised by
+        # that much (boards.py): a bare leak must not read as a cable, which
+        # is the wrong direction to be wrong in before transmitting.
+        board = r.board()
+        leak_ceiling = (48.0 if r.rx_lo() >= 3e9 else 42.0) + board.leak_margin_db
         threshold = leak_ceiling + 8.0
         if loop_db is not None and loop_db > threshold:
             verdict = "loopback"
@@ -957,7 +1033,9 @@ def sdr_check_rf_setup(
                     "The receive port is quiet, which is consistent with a load "
                     "or with nothing attached.")
 
-        payload = {"verdict": verdict, "ambient_above_floor_db": round(ambient, 1),
+        payload = {"verdict": verdict, "board": board.name,
+                   "thresholds_measured_on_this_board": board.key == "r1",
+                   "ambient_above_floor_db": round(ambient, 1),
                    "noise_floor_dbfs": round(floor, 2),
                    "loopback_return_db": None if loop_db is None else round(loop_db, 1),
                    "transmit_port_sensed": False}
@@ -969,10 +1047,19 @@ def sdr_check_rf_setup(
                 ("Probe return", "not run" if loop_db is None else f"{loop_db:.1f} dB"),
             ]), "",
             "**The transmit port itself was not sensed and cannot be.** There is "
-            "no coupler or detector on it. If this board has the PGA-102+ fitted "
-            "it reaches about +19 dBm, so before transmitting satisfy yourself by "
+            "no coupler or detector on it. "
+            + ("If this board has the PGA-102+ fitted it reaches about +19 dBm, "
+               if board.key == "r1" else
+               f"This is a {board.name}: its transmit power is not measured and "
+               f"is taken as up to {board.full_scale_dbm:+.1f} dBm, ")
+            + "so before transmitting satisfy yourself by "
             "other means that TX is not feeding an antenna you did not intend, "
-            "and that any loopback has at least 20 dB of attenuation in it." + probe_note,
+            "and that any loopback has at least 20 dB of attenuation in it."
+            + ("" if board.key == "r1" else
+               "\n\n> The probe's thresholds were measured on a PlutoSky R1 and "
+               "are shifted by an assumed margin here; treat a verdict near a "
+               "threshold as uncertain.")
+            + probe_note,
         ])
         return formatting.render(payload, md, response_format)
     except Exception as exc:

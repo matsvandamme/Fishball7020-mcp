@@ -54,7 +54,8 @@ def table(rows: list[tuple[str, object]]) -> str:
 def status_markdown(s: dict) -> str:
     engaged = s["fpga_filter_engaged"]
     rows = [
-        ("Board", f"{s['hw_model']} (fw {s['fw_version']})"),
+        ("Board", f"**{s.get('board', 'unknown')}** - {s['hw_model']} "
+                  f"(fw {s['fw_version']}, Linux {s.get('kernel', 'unknown')})"),
         ("RX LO", hz(s["rx_lo_hz"])),
         ("Converter rate", hz(s["converter_rate_hz"])),
         ("Delivered rate", hz(s["delivered_rate_hz"])),

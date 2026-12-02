@@ -144,7 +144,24 @@ class Iiod:
     # -- attributes ---------------------------------------------------------
 
     def version(self) -> str:
-        return self._text_command("VERSION")
+        """IIOD's version, e.g. '0.26.v0.26'.
+
+        The one command whose reply is NOT length-prefixed: the string comes
+        back on a line of its own. Read as a normal reply, its first number
+        was taken for a byte count and the call failed on every board.
+        """
+        self._send("VERSION")
+        line = self._f.readline()
+        if not line:
+            raise ConnectionError("IIOD closed the connection during: VERSION")
+        return line.decode(errors="replace").strip()
+
+    def peer_address(self) -> str | None:
+        """The address this session is connected to, once it is connected."""
+        try:
+            return self._sock.getpeername()[0] if self._sock else None
+        except OSError:
+            return None
 
     def context_xml(self) -> str:
         """The full context description. Includes a trailing non-XML preamble."""

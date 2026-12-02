@@ -17,6 +17,9 @@ come back:
   * sample_gpio_pattern's validation - a buffer that is not a whole number of
     cycles produces a clock that stutters once per wrap, which looks like a
     hardware fault and is not.
+  * the board profile - an R2 reported with the R1's header table says 3.3 V
+    about pins that are 1.8 V, and a safety gate that assumes the R1's power
+    passes transmits on an R2 that it should refuse.
 
 Standard library only, and it runs with or without numpy, because dsp.py has
 two code paths and CI covers both.
@@ -39,8 +42,8 @@ from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
-from fishball_sdr_mcp import dsp, radio as radio_mod, server, sigmf          # noqa: E402
-from fishball_sdr_mcp.iiod import DEFAULT_PORT, mask_for              # noqa: E402
+from fishball_sdr_mcp import boards, dsp, radio as radio_mod, server, sigmf  # noqa: E402
+from fishball_sdr_mcp.iiod import DEFAULT_PORT, Iiod, mask_for        # noqa: E402
 
 
 class TestMaskFor(unittest.TestCase):
@@ -761,6 +764,202 @@ class TestTxSafetyGate(unittest.TestCase):
         with mock.patch("urllib.request.urlopen") as urlopen:
             self.g.check("x", 868e6, 868e6, -40, 0.5, "whatever")
         urlopen.assert_not_called()
+
+
+R1_MODEL = "FISH Ball PlutoSDR Rev.A (Z7020-AD9361)"
+R2_MODEL = "FISH Ball PlutoSDR R2 (Z7020/AD9361)"
+
+
+def _radio_reporting(model: str, kernel: str = "6.12.0") -> "radio_mod.Radio":
+    """A Radio that believes it has read this context, and never connects."""
+    r = radio_mod.Radio(uri="ip:127.0.0.1")
+    r._devices = {}
+    r._context_attrs = {"hw_model": model, "local,kernel": kernel,
+                        "fw_version": "test"}
+    return r
+
+
+class TestBoardProfiles(unittest.TestCase):
+    """The two boards answer the same IIO names and differ where it can hurt."""
+
+    def test_the_two_released_models_are_told_apart(self):
+        self.assertEqual(boards.identify(R1_MODEL).key, "r1")
+        self.assertEqual(boards.identify(R2_MODEL).key, "r2")
+
+    def test_anything_else_is_unknown_and_says_so(self):
+        for model in ("Analog Devices PlutoSDR Rev.B (Z7010-AD9364)", "", None):
+            b = boards.identify(model)
+            self.assertEqual(b.key, "unknown")
+            self.assertFalse(b.has_own_estimate)
+            self.assertIn("neither", b.caveat)
+
+    def test_r2_header_is_not_the_r1s(self):
+        r1, r2 = boards.R1, boards.R2
+        self.assertEqual((r1.header_volts, r2.header_volts), (3.3, 1.8))
+        self.assertEqual([p.jp5_pin for p in r1.sample_gpio], [7, 9, 11, 13])
+        self.assertEqual([p.jp5_pin for p in r2.sample_gpio], [7, 9, 11, 13])
+        self.assertEqual([p.ball for p in r2.sample_gpio], ["M19", "M20", "M21", "M22"])
+        self.assertEqual([p.ball for p in r1.sample_gpio], ["V10", "U9", "U10", "T9"])
+        self.assertEqual(r1.ground_pins, (2, 20))
+        self.assertEqual(r2.ground_pins, (2, 22, 24))
+        self.assertIn("5 V", r2.header)
+
+    def test_r2_is_assumed_louder_and_never_called_measured(self):
+        self.assertTrue(boards.R1.has_own_estimate)
+        self.assertFalse(boards.R2.has_own_estimate)
+        # Neither board's output has been metered; no profile may say it was.
+        for b in (boards.R1, boards.R2):
+            self.assertNotIn("measured output", b.power_label + b.caveat)
+        self.assertAlmostEqual(boards.R2.full_scale_dbm - boards.R1.full_scale_dbm, 7.5)
+        self.assertGreater(boards.R2.leak_margin_db, 0)
+
+    def test_sysfs_gpio_numbers_follow_the_kernel(self):
+        self.assertEqual([boards.sysfs_gpio(i, "6.12.0-g947298737646-dirty")
+                          for i in range(4)], [584, 585, 586, 587])
+        self.assertEqual([boards.sysfs_gpio(i, "5.15.0-175882-g1a2b3c")
+                          for i in range(4)], [978, 979, 980, 981])
+        self.assertIsNone(boards.sysfs_gpio(0, ""))
+        self.assertEqual(boards.firmware_family("6.12.0"), "modern")
+        self.assertEqual(boards.firmware_family("5.15.0"), "factory")
+        self.assertEqual(boards.firmware_family(None), "unknown")
+
+    def test_grounds_read_as_a_sentence(self):
+        self.assertEqual(boards.R1.grounds, "2 or 20")
+        self.assertEqual(boards.R2.grounds, "2, 22 or 24")
+
+
+class TestSampleGpioReportsTheBoardThatAnswered(unittest.TestCase):
+    def _pins(self, model, kernel):
+        r = _radio_reporting(model, kernel)
+        with mock.patch.object(r, "read_dev", return_value="0"):
+            return r.sample_gpio()
+
+    def test_r1_on_the_modern_kernel(self):
+        out = self._pins(R1_MODEL, "6.12.0")
+        self.assertEqual(out["header_volts"], 3.3)
+        pin = out["pins"]["sample_gpio[0]"]
+        self.assertEqual((pin["header_net"], pin["fpga_ball"], pin["linux_gpio"],
+                          pin["gpio_line"]), ("3V3_IO1", "V10", 584, "gpiochip0 72"))
+
+    def test_r2_gets_its_own_table(self):
+        out = self._pins(R2_MODEL, "6.12.0")
+        self.assertEqual(out["board"], "PlutoSky R2")
+        self.assertEqual(out["header_volts"], 1.8)
+        self.assertEqual(out["ground_pins"], [2, 22, 24])
+        self.assertFalse(out["tested_on_this_board"])
+        self.assertEqual(out["pins"]["sample_gpio[3]"]["header_net"], "EXT_IO5_N")
+        self.assertEqual(out["pins"]["sample_gpio[3]"]["fpga_ball"], "M22")
+
+    def test_factory_kernel_keeps_the_old_numbers(self):
+        out = self._pins(R1_MODEL, "5.15.0")
+        self.assertEqual(out["pins"]["sample_gpio[1]"]["linux_gpio"], 979)
+
+
+class TestGateUsesTheBoardsPower(unittest.TestCase):
+    """2.4 GHz, -5 dB, full scale: +14 dBm on an R1, under the 20 dBm limit.
+    The same settings on an R2 are taken as +21.5 dBm and must be refused."""
+
+    def setUp(self):
+        from fishball_sdr_mcp import txgate
+        self.g = txgate
+        self._env = os.environ.pop("TYPESAFE_API_KEY", None)
+
+    def tearDown(self):
+        if self._env is not None:
+            os.environ["TYPESAFE_API_KEY"] = self._env
+
+    def test_r1_passes_and_r2_is_refused(self):
+        args = ("transmit a tone", 2440e6, 2440e6, -5.0, 1.0, None)
+        self.assertTrue(self.g.check(*args).allowed)
+        r2 = boards.R2
+        d = self.g.check(*args, full_scale_dbm=r2.full_scale_dbm,
+                         power_label=r2.power_label)
+        self.assertFalse(d.allowed)
+        self.assertIn("+21.5 dBm", d.message)
+        self.assertIn("assumed upper bound", d.message)
+
+    def test_the_server_gate_asks_the_board(self):
+        with mock.patch.object(server, "_radio", _radio_reporting(R2_MODEL)):
+            d = server._gate("transmit a tone", 2440e6, 2440e6, -5.0, 1.0, None, False)
+            self.assertFalse(d.allowed)
+            note = server._gate_note(d, "x")
+            self.assertIn("PlutoSky R2", note)
+            self.assertIn("not been measured", note)
+        with mock.patch.object(server, "_radio", _radio_reporting(R1_MODEL)):
+            self.assertTrue(server._gate("transmit a tone", 2440e6, 2440e6,
+                                         -5.0, 1.0, None, False).allowed)
+
+
+class TestTxGainReadsBackThePortItSet(unittest.TestCase):
+    def test_channel_one_reads_channel_one(self):
+        r = _radio_reporting(R1_MODEL)
+        reads = []
+        with mock.patch.object(r, "write"), \
+             mock.patch.object(r, "read", side_effect=lambda d, ch, a, output=False:
+                               (reads.append(ch), "-30.000000 dB")[1]):
+            r.set_tx_gain(-30.0, channel="1")
+        self.assertEqual(reads, ["voltage1"])
+
+
+class TestMdnsReply(unittest.TestCase):
+    """A reply as avahi sends it: PTR answer, SRV and A in the additionals,
+    names compressed. The board is found by the SRV target, whatever it was
+    renamed to."""
+
+    @staticmethod
+    def _name(labels):
+        return b"".join(bytes([len(x)]) + x.encode() for x in labels) + b"\x00"
+
+    def _reply(self):
+        svc = self._name(["_iio", "_tcp", "local"])                  # at offset 12
+        head = struct.pack("!6H", 0, 0x8400, 0, 1, 0, 2)
+        inst = b"\x17iiod on fishball-lab-42" + b"\xc0\x0c"           # -> service
+        ptr = svc + struct.pack("!HHIH", 12, 1, 10, len(inst)) + inst
+        host = self._name(["fishball-lab-42", "local"])
+        host_at = 12 + len(ptr) + 2 + 10 + 6
+        srv_rdata = struct.pack("!HHH", 0, 0, 30431) + host
+        srv = b"\xc0" + bytes([12 + len(svc) + 10]) \
+            + struct.pack("!HHIH", 33, 1, 10, len(srv_rdata)) + srv_rdata
+        a = b"\xc0" + bytes([host_at]) + struct.pack("!HHIH", 1, 1, 10, 4) \
+            + bytes([192, 168, 129, 77])
+        return head + ptr + srv + a
+
+    def test_srv_target_and_its_address(self):
+        self.assertEqual(radio_mod.parse_mdns_reply(self._reply()),
+                         [("fishball-lab-42.local", "192.168.129.77")])
+
+    def test_garbage_is_empty_not_a_crash(self):
+        self.assertEqual(radio_mod.parse_mdns_reply(b""), [])
+        self.assertEqual(radio_mod.parse_mdns_reply(b"\x00" * 11), [])
+        self.assertEqual(radio_mod.parse_mdns_reply(self._reply()[:40]), [])
+        looping = struct.pack("!6H", 0, 0, 0, 1, 0, 0) + b"\xc0\x0c"
+        self.assertEqual(radio_mod.parse_mdns_reply(looping), [])
+
+
+class TestIiodVersion(unittest.TestCase):
+    """VERSION is the one reply with no length line. Parsed as a normal reply,
+    '0.26.v0.26' was read as a byte count and the call raised on every board."""
+
+    def test_reads_the_bare_line(self):
+        import io
+        c = Iiod("127.0.0.1")
+        c._sock = object()                      # looks connected; never used
+        c._f = mock.Mock()
+        c._f.readline.return_value = b"0.26.v0.26\n"
+        self.assertEqual(c.version(), "0.26.v0.26")
+        c._f.write.assert_called_once_with(b"VERSION\r\n")
+
+
+class TestStatusNamesTheBoard(unittest.TestCase):
+    def test_board_row(self):
+        from fishball_sdr_mcp import formatting
+        s = {"board": "PlutoSky R2", "hw_model": R2_MODEL, "fw_version": "v0.2",
+             "kernel": "6.12.0", "rx_lo_hz": 1, "converter_rate_hz": 1,
+             "delivered_rate_hz": 1, "fpga_filter_engaged": False,
+             "fpga_decimation": 1, "rf_bandwidth_hz": 1, "hardwaregain_db": "1",
+             "gain_control_mode": "manual", "rssi": "1", "temperature_c": 1,
+             "ensm_mode": "fdd", "rx_path_rates": ""}
+        self.assertIn("**PlutoSky R2**", formatting.status_markdown(s))
 
 
 if __name__ == "__main__":

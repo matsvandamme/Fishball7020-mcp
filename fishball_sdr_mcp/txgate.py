@@ -20,9 +20,12 @@ Every transmit tool asks `check` before it touches the radio. Two layers:
    whatever the rules and TypeSafe say - no reason needed - and the reply and
    the log carry a warning naming what was overruled.
 
-The power estimate is the README's figure: about +19 dBm at 0 dB gain and full
-scale, falling 1 dB per dB of attenuation and with 20*log10(scale). It is an
-estimate of conducted power; antenna gain is unknown and not included.
+The power estimate is the README's figure for the PlutoSky R1: about +19 dBm
+at 0 dB gain and full scale, falling 1 dB per dB of attenuation and with
+20*log10(scale). It is an estimate of conducted power; antenna gain is unknown
+and not included. The caller passes the figure for the board it is talking to
+(boards.py): the R2's output is unmeasured, so its figure is an assumed upper
+bound and the messages say so rather than calling it an estimate.
 
 SDR_MCP_TX_BANDS, when set, still restricts frequencies on top of all this.
 """
@@ -59,10 +62,11 @@ ACCEPT_AT = 0.8
 RADIATES_BELOW = 0.5
 
 
-def estimate_dbm(tx_gain_db: float, scale: float) -> float:
+def estimate_dbm(tx_gain_db: float, scale: float,
+                 full_scale_dbm: float = FULL_SCALE_DBM) -> float:
     if scale <= 0:
         return -math.inf
-    return FULL_SCALE_DBM + tx_gain_db + 20 * math.log10(scale)
+    return full_scale_dbm + tx_gain_db + 20 * math.log10(scale)
 
 
 @dataclass
@@ -76,16 +80,23 @@ class Flag:
     reasons: list[str] = field(default_factory=list)
 
 
-def assess(low_hz: float, high_hz: float, tx_gain_db: float, scale: float) -> Flag:
-    """Apply the band and power rules to a transmit spanning low_hz..high_hz."""
-    dbm = estimate_dbm(tx_gain_db, scale)
+def assess(low_hz: float, high_hz: float, tx_gain_db: float, scale: float,
+           full_scale_dbm: float = FULL_SCALE_DBM,
+           power_label: str = "estimated output") -> Flag:
+    """Apply the band and power rules to a transmit spanning low_hz..high_hz.
+
+    `full_scale_dbm` is what the board is taken to emit at 0 dB and full scale,
+    and `power_label` how that number is worded: an estimate on a board whose
+    output was measured, an assumed bound on one where it was not.
+    """
+    dbm = estimate_dbm(tx_gain_db, scale, full_scale_dbm)
     flag = Flag(low_hz, high_hz, dbm)
     for name, lo, hi, limit in BANDS:
         if lo * 1e6 <= low_hz and high_hz <= hi * 1e6:
             flag.band, flag.limit_dbm = name, limit
             if dbm > limit:
                 flag.reasons.append(
-                    f"estimated output {dbm:+.1f} dBm is over the {name} limit of "
+                    f"{power_label} {dbm:+.1f} dBm is over the {name} limit of "
                     f"{limit:+.0f} dBm")
             return flag
     span = (f"{low_hz/1e6:.4f} MHz" if low_hz == high_hz
@@ -182,12 +193,14 @@ class Decision:
 
 def check(what: str, low_hz: float, high_hz: float, tx_gain_db: float,
           scale: float, override_reason: str | None,
-          force: bool = False) -> Decision:
+          force: bool = False, full_scale_dbm: float = FULL_SCALE_DBM,
+          power_label: str = "estimated output") -> Decision:
     """Decide whether a transmit may go ahead. Never touches the radio.
 
     With force, a refusal becomes a warning and the transmit goes ahead.
     """
-    decision = _decide(what, low_hz, high_hz, tx_gain_db, scale, override_reason)
+    decision = _decide(what, low_hz, high_hz, tx_gain_db, scale, override_reason,
+                       full_scale_dbm, power_label)
     if decision.allowed or not force:
         return decision
     advice = (decision.message.removeprefix(f"Refusing to {what}: ").split("\n\n")[0]
@@ -200,10 +213,13 @@ def check(what: str, low_hz: float, high_hz: float, tx_gain_db: float,
 
 
 def _decide(what: str, low_hz: float, high_hz: float, tx_gain_db: float,
-            scale: float, override_reason: str | None) -> Decision:
-    flag = assess(low_hz, high_hz, tx_gain_db, scale)
+            scale: float, override_reason: str | None,
+            full_scale_dbm: float = FULL_SCALE_DBM,
+            power_label: str = "estimated output") -> Decision:
+    flag = assess(low_hz, high_hz, tx_gain_db, scale, full_scale_dbm, power_label)
     if not flag.reasons:
-        return Decision(True, "", f"TX GATE pass: {flag.band}, est {flag.dbm:+.1f} dBm")
+        return Decision(True, "", f"TX GATE pass: {flag.band}, est {flag.dbm:+.1f} dBm "
+                                  f"(full scale taken as {full_scale_dbm:+.1f} dBm)")
 
     why = "; ".join(flag.reasons)
     reason = (override_reason or "").strip()

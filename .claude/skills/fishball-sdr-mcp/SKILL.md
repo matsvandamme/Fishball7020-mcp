@@ -37,7 +37,9 @@ It was opt-in; the board's owner asked for it available without ceremony.
 Code refuses a transmit that leaves the EU licence-free bands (433.05–434.79,
 863–870, 2400–2483.5, 5725–5875 MHz; LO leakage, chirp sweep and an IQ file's
 full sample-rate width all count) or exceeds the band's power limit, estimated
-as +19 dBm + gain + 20·log10(scale). `override_reason` gets past it; with
+as full scale + gain + 20·log10(scale). Full scale is +19 dBm on an R1 and an
+assumed +26.5 dBm on an R2 (`boards.py`; the gate asks the board which it is).
+`override_reason` gets past it; with
 `TYPESAFE_API_KEY` set, TypeSafe's Jev model must first read the reason as a
 safe setup (conducted/no antenna, shielded, or licensed *for that frequency*),
 and a TypeSafe outage refuses. `force=true` transmits regardless, with a
@@ -60,10 +62,16 @@ use, and the DHCP hostname a router displays, which stock firmware never sends.
 `ip:fishball.local` follows the board over USB, a router or a cable straight to
 the PC (the PC serving DHCP), but needs mDNS on this machine; `192.168.2.1` is
 only the USB gadget, and only while the PC's USB network is up. When the name
-fails, the only symptom is a connection error. It tries the configured URI,
-`192.168.2.1`, `fishball.local`, `Fishball7020.local`, `pluto.local` and up to
-16 ARP neighbours concurrently with an 8 s deadline,
-and reports `hw_model` plus what to set `SDR_MCP_URI` to. A file error (missing
+fails, the only symptom is a connection error. It asks the network who
+announces `_iio._tcp` (one mDNS question from an ordinary socket, so a renamed
+board is found too), and tries the configured URI, `192.168.2.1`,
+`fishball.local`, `fishball-r1.local`, `fishball-r2.local`,
+`Fishball7020.local`, `pluto.local` and ARP neighbours, up to 24 hosts
+concurrently with an 8 s deadline. It reports one entry per board (grouped by
+`hw_serial`): which board it is, its firmware, what to set `SDR_MCP_URI` to and
+every other address that reaches it. Names resolve inside the probe threads: a
+`.local` name nothing answers to blocks for seconds. On macOS the ARP table can
+come back empty to a process without Local Network permission; mDNS covers it. A file error (missing
 IQ file, unwritable capture dir) is reported as a file problem, not as
 "cannot reach the radio" - `errors.describe` tells them apart.
 
@@ -71,7 +79,10 @@ IQ file, unwritable capture dir) is reported as a file problem, not as
 routing bit: the four bits the 12-bit DAC discards from each sample either
 reach four header pins (JP5 7/9/11/13; sysfs GPIO 978–981 on the vendor's 5.15
 kernel, 584–587 on the 6.12 one — resolve it by label, not with `gpiofind`, which
-the Debian rootfs does not ship) or they do not. Nothing
+the Debian rootfs does not ship) or they do not. The tool reports the board's
+own table: **3.3 V on an R1, 1.8 V on an R2** (different nets, balls and ground
+pins, and pin 1 of the R2's header is 5 V), and the sysfs numbers for the
+running kernel, from `local,kernel` in the IIO context. Nothing
 is emitted by turning it on — the pins move only while a buffer is streaming,
 and what they do is whatever is in the low nibble of those samples, OR-ed in
 **last** after any scaling. `sdr_sample_gpio_clock` authors such a pattern (and
@@ -222,9 +233,10 @@ and it is **REQUIRED** - no default since 2026-09-30 (it was `"both"`). Name the
 port you mean to key; ask the operator which port is terminated if you do not
 know. Never pass `"both"` just to make a call go through.
 
-**This board can destroy its own receiver.** It ships in a variant with a
+**This board can destroy its own receiver.** The R1 ships in a variant with a
 Mini-Circuits PGA-102+ power amplifier and reaches about **+19 dBm**, against a
-receive port rated to **+2.5 dBm**. Any loopback needs at least 20 dB of
+receive port rated to **+2.5 dBm**. The R2's output is unmeasured and its loop
+has about 7.5 dB more gain, so assume it is worse, not better. Any loopback needs at least 20 dB of
 attenuation. Refusals and docs should say this plainly rather than repeat the
 generic "+7 dBm" figure that applies to a bare AD9361.
 

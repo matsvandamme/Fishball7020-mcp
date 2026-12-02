@@ -1,4 +1,9 @@
-"""Radio operations for the Fishball7020, built on the raw IIOD client.
+"""Radio operations for the PlutoSky R1 and R2, built on the raw IIOD client.
+
+Both boards answer the same device and channel names, so nothing here branches
+on the board for tuning, capturing or transmitting. What does differ - header
+pins, transmit power, the leak the cabling probe compares against - lives in
+boards.py and is looked up from the board's own hw_model.
 
 Devices are resolved by NAME rather than by the iio:deviceN ids, because those
 ids depend on probe order and shift between firmware builds. Names
@@ -14,7 +19,7 @@ import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 
-from . import errors
+from . import boards, errors
 from .iiod import DEFAULT_PORT, Iiod, IiodError, mask_for
 
 PHY = "ad9361-phy"
@@ -32,9 +37,10 @@ LO_MAX_HZ = 6_000_000_000
 # Most attenuation the AD9361 TX chain offers. The board's device tree boots it
 # at only -10 dB (adi,tx-attenuation-mdB = 10000).
 TX_ATTEN_MAX_DB = -89.75
-# How hard the setup probe transmits. About -41 dBm at the port with the PA
-# fitted: loud enough to find a cable through a 50 dB pad, quiet enough to be
-# meaningless into an antenna and 44 dB under what the receive port survives.
+# How hard the setup probe transmits. About -41 dBm at the port on an R1 with
+# the PA fitted: loud enough to find a cable through a 50 dB pad, quiet enough
+# to be meaningless into an antenna and 44 dB under what the receive port
+# survives. An R2's output is unmeasured; boards.py assumes up to 7.5 dB more.
 PROBE_ATTEN_DB = 60.0
 
 
@@ -55,81 +61,224 @@ def _host_from_uri(uri: str) -> tuple[str, int]:
     return uri, DEFAULT_PORT
 
 
-def find_boards(extra: list[str] | None = None) -> list[dict]:
-    """Which addresses actually answer IIOD?
+# Names a board may answer to. fishball is the devkit's default hostname (R1
+# and R2 alike, so two fresh boards on one network collide on it); the -r1 and
+# -r2 forms are what owners of both tend to rename them to; pluto is what an
+# unpatched rootfs inherited from the ADALM-Pluto. Names are cheap to try and
+# are the only thing that keeps working when DHCP moves the address.
+BOARD_NAMES = ("fishball.local", "fishball-r1.local", "fishball-r2.local",
+               "Fishball7020.local", "pluto.local")
+USB_ADDRESS = "192.168.2.1"
 
-    The server defaults to the name fishball.local. If mDNS is unavailable
-    here, or the board was renamed, the only symptom is a connection error
-    that says nothing about where to look. Try the obvious places and report
-    what answered, so the fix is "set SDR_MCP_URI to this" rather than a hunt.
+
+def _dns_name(packet: bytes, pos: int) -> tuple[str, int]:
+    """Decode a DNS name at pos, following compression. Returns (name, next)."""
+    labels: list[str] = []
+    end = None
+    for _ in range(64):                         # a loop of pointers must end
+        if pos >= len(packet):
+            raise ValueError("truncated DNS name")
+        n = packet[pos]
+        if n == 0:
+            pos += 1
+            break
+        if n & 0xC0 == 0xC0:
+            if pos + 1 >= len(packet):
+                raise ValueError("truncated DNS pointer")
+            if end is None:
+                end = pos + 2
+            pos = ((n & 0x3F) << 8) | packet[pos + 1]
+            continue
+        labels.append(packet[pos + 1:pos + 1 + n].decode("utf-8", "replace"))
+        pos += 1 + n
+    else:
+        raise ValueError("DNS name does not terminate")
+    return ".".join(labels), (end if end is not None else pos)
+
+
+def parse_mdns_reply(packet: bytes) -> list[tuple[str, str | None]]:
+    """(hostname, IPv4 address or None) for every SRV target in an mDNS reply."""
+    import struct
+    if len(packet) < 12:
+        return []
+    _id, _flags, qd, an, ns, ar = struct.unpack("!6H", packet[:12])
+    pos = 12
+    targets: list[str] = []
+    addresses: dict[str, str] = {}
+    try:
+        for _ in range(qd):
+            _, pos = _dns_name(packet, pos)
+            pos += 4
+        for _ in range(an + ns + ar):
+            name, pos = _dns_name(packet, pos)
+            rtype, _cls, _ttl, rdlen = struct.unpack("!HHIH", packet[pos:pos + 10])
+            pos += 10
+            if rtype == 33 and rdlen > 6:                       # SRV
+                target, _ = _dns_name(packet, pos + 6)
+                if target not in targets:
+                    targets.append(target)
+            elif rtype == 1 and rdlen == 4:                     # A
+                addresses[name.lower()] = ".".join(str(x) for x in packet[pos:pos + 4])
+            pos += rdlen
+    except (ValueError, struct.error):
+        pass                                    # use whatever parsed before the damage
+    return [(t, addresses.get(t.lower())) for t in targets]
+
+
+def mdns_browse(service: str = "_iio._tcp.local", wait: float = 1.2) -> list[str]:
+    """Hosts announcing an IIO service on the local network, by name or address.
+
+    Every board announces iiod as _iio._tcp, whatever it has been renamed to,
+    so this finds a board the name list does not know. One multicast question
+    with the unicast-reply bit set, from an ordinary port: no mDNS library, and
+    no need to own port 5353. Quiet on failure - it is one source among several.
     """
     import socket
-    import subprocess
-
-    candidates: list[str] = ["192.168.2.1"]
-    current, _ = _host_from_uri(_env_uri())
-    if current not in candidates:
-        candidates.insert(0, current)
-    # fishball is the devkit's default hostname (patches/0013 then 0014);
-    # pluto is what an unpatched rootfs still answers to, and was buildroot's
-    # default inherited from the ADALM-Pluto. Names are cheap to try and are the
-    # only thing that keeps working when DHCP moves the address.
-    for name in ("fishball.local", "Fishball7020.local", "pluto.local"):
-        try:
-            candidates.append(socket.gethostbyname(name))
-        except OSError:
-            pass
-    try:                                  # hosts this machine has recently talked to
-        out = subprocess.run(["ip", "neigh"], capture_output=True, text=True,
-                             timeout=5).stdout
-        for line in out.splitlines():
-            parts = line.split()
-            if parts and parts[0].count(".") == 3:
-                candidates.append(parts[0])
-    except Exception:
+    import struct
+    query = struct.pack("!6H", 0, 0, 1, 0, 0, 0)
+    for label in service.split("."):
+        query += bytes([len(label)]) + label.encode()
+    query += b"\x00" + struct.pack("!HH", 12, 0x8001)           # PTR, IN + unicast reply
+    hosts: list[str] = []
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    except OSError:
+        return hosts
+    try:
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+        sock.sendto(query, ("224.0.0.251", 5353))
+        deadline = time.monotonic() + wait
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            sock.settimeout(left)
+            try:
+                packet, (source, _port) = sock.recvfrom(9000)
+            except OSError:
+                break
+            found = parse_mdns_reply(packet)
+            # The name where there is one - it survives an address change - and
+            # the sender's address when the reply could not be read.
+            for name, _addr in found or [("", None)]:
+                host = name or source
+                if host not in hosts:
+                    hosts.append(host)
+    except OSError:
         pass
+    finally:
+        sock.close()
+    return hosts
+
+
+def arp_neighbours() -> list[str]:
+    """IPv4 addresses this machine has recently talked to, on any platform."""
+    import re
+    import subprocess
+    for cmd in (["ip", "neigh"], ["arp", "-an"], ["arp", "-a"]):
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=5).stdout
+        except Exception:
+            continue                            # not on this platform; try the next
+        found = []
+        for line in out.splitlines():
+            if "incomplete" in line.lower() or "FAILED" in line:
+                continue                        # asked, never answered
+            m = re.search(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", line)
+            if m and not m.group(1).startswith(("224.", "239.", "255.")) \
+                    and not m.group(1).endswith(".255"):
+                found.append(m.group(1))
+        if found:
+            return found
+    return []
+
+
+def find_boards(extra: list[str] | None = None) -> list[dict]:
+    """Which boards actually answer IIOD, and which board each one is.
+
+    The server defaults to the name fishball.local. If the board was renamed,
+    or two boards are on the network, the only symptom is a connection error
+    that says nothing about where to look. Try the obvious places and report
+    what answered - one entry per BOARD, however many names and addresses reach
+    it - so the fix is "set SDR_MCP_URI to this" rather than a hunt.
+    """
+    current, _ = _host_from_uri(_env_uri())
+    candidates: list[str] = [current, *BOARD_NAMES, USB_ADDRESS]
+    candidates += mdns_browse()
     if extra:
         candidates.extend(extra)
+    candidates += arp_neighbours()
 
     seen: list[str] = []
     for host in candidates:
-        if host not in seen:
-            seen.append(host)
+        if host and host.rstrip(".").lower() not in [s.lower() for s in seen]:
+            seen.append(host.rstrip("."))
     # Bounded: a LAN with dozens of stale ARP neighbours must not turn this
-    # into a minutes-long crawl. The default and mDNS names come first, so the
-    # cap only ever drops distant strangers.
-    seen = seen[:16]
-    try:
-        current_ip = socket.gethostbyname(current)
-    except OSError:
-        current_ip = current
+    # into a minutes-long crawl. The default, the names and what mDNS found
+    # come first, so the cap only ever drops distant strangers.
+    seen = seen[:24]
 
     def probe(host: str) -> dict | None:
+        # Resolution happens in here, on purpose: a .local name that nothing
+        # answers to can block for seconds, and resolving the list up front
+        # made every search pay that once per name.
         try:
             with Iiod(host, DEFAULT_PORT, timeout=1.5) as c:
+                address = c.peer_address() or host
                 xml = c.context_xml()
-            model = ""
-            for attr in ET.fromstring(xml).iter("context-attribute"):
-                if attr.get("name") == "hw_model":
-                    model = attr.get("value", "")
-                    break
-            return {"uri": f"ip:{host}", "hw_model": model or "unknown",
-                    "current": host in (current, current_ip)}
+            attrs = {a.get("name"): a.get("value", "")
+                     for a in ET.fromstring(xml).iter("context-attribute")}
+            return {"host": host, "address": address, "attrs": attrs}
         except Exception:
             return None
 
     from concurrent.futures import ThreadPoolExecutor, as_completed
-    found = []
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        futures = {pool.submit(probe, h): h for h in seen}
+    answers: list[dict] = []
+    pool = ThreadPoolExecutor(max_workers=12)
+    try:
+        futures = [pool.submit(probe, h) for h in seen]
         try:
             for fut in as_completed(futures, timeout=8.0):
                 r = fut.result()
                 if r:
-                    found.append(r)
+                    answers.append(r)
         except Exception:
             pass                        # deadline hit: report what answered
-    found.sort(key=lambda b: (not b["current"], b["uri"]))
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    def rank(host: str) -> tuple:
+        # Which of a board's routes to recommend: the one in use, then a name
+        # (it survives DHCP), then a LAN address, and the USB address last - it
+        # is the same on every board, so it cannot tell two of them apart.
+        is_ip = host.replace(".", "").isdigit()
+        return (host != current, is_ip, host == USB_ADDRESS, seen.index(host))
+
+    by_board: dict[str, list[dict]] = {}
+    for a in answers:
+        key = a["attrs"].get("hw_serial") or a["address"]
+        by_board.setdefault(key, []).append(a)
+
+    found = []
+    for serial, routes in by_board.items():
+        routes.sort(key=lambda a: rank(a["host"]))
+        attrs = routes[0]["attrs"]
+        model = attrs.get("hw_model", "")
+        uris = []
+        for a in routes:
+            if f"ip:{a['host']}" not in uris:
+                uris.append(f"ip:{a['host']}")
+        found.append({
+            "uri": uris[0],
+            "also_at": uris[1:],
+            "addresses": sorted({a["address"] for a in routes}),
+            "board": boards.identify(model).name,
+            "hw_model": model or "unknown",
+            "fw_version": attrs.get("fw_version", "unknown"),
+            "serial": attrs.get("hw_serial", ""),
+            "current": any(a["host"] == current for a in routes),
+        })
+    found.sort(key=lambda b: (not b["current"], b["board"], b["uri"]))
     return found
 
 
@@ -269,6 +418,13 @@ class Radio:
         self.devices()
         return self._context_attrs
 
+    def board(self) -> boards.Board:
+        """Which board this is, from the hw_model its device tree reports."""
+        return boards.identify(self.context_attrs().get("hw_model"))
+
+    def kernel(self) -> str:
+        return self.context_attrs().get("local,kernel", "") or ""
+
     def device_id(self, name: str) -> str:
         devs = self.devices()
         if name not in devs:
@@ -309,7 +465,14 @@ class Radio:
         RF sample that carried them. The enable is a device attribute added by
         the devkit's patch 0007; firmware without it has no such attribute,
         which is worth saying plainly rather than reporting a bare IIO error.
+
+        The pin NUMBERS are the same on both boards; the nets, the FPGA balls,
+        the ground pins and - the one that damages things - the voltage are
+        not. The sysfs GPIO numbers moved with the kernel. Both come from what
+        the board reports, never from a table that assumes an R1.
         """
+        board = self.board()
+        kernel = self.kernel()
         try:
             if enable is not None:
                 self.write_dev(TX, "tx_sample_gpio_en", 1 if enable else 0)
@@ -324,11 +487,20 @@ class Radio:
             ) from exc
         return {
             "enabled": state not in ("0", ""),
-            "pins": {f"sample_gpio[{i}]": {"header_net": f"3V3_IO{i + 1}",
-                                           "jp5_pin": 7 + 2 * i,
-                                           "fpga_ball": b,
-                                           "linux_gpio": 978 + i}
-                     for i, b in enumerate(("V10", "U9", "U10", "T9"))},
+            "board": board.name,
+            "header_volts": board.header_volts,
+            "header": board.header,
+            "ground_pins": list(board.ground_pins),
+            "kernel": kernel or "unknown",
+            "tested_on_this_board": board.key == "r1",
+            "pins": {f"sample_gpio[{i}]": {
+                         "header_net": pin.net,
+                         "jp5_pin": pin.jp5_pin,
+                         "fpga_ball": pin.ball,
+                         "gpio_line": f"gpiochip0 {boards.SAMPLE_GPIO_FIRST_LINE + i}",
+                         "gpio_line_name": f"sample_gpio{i}",
+                         "linux_gpio": boards.sysfs_gpio(i, kernel)}
+                     for i, pin in enumerate(board.sample_gpio)},
         }
 
     # -- status -------------------------------------------------------------
@@ -361,9 +533,15 @@ class Radio:
         converter = self.converter_rate()
         delivered = self.delivered_rate()
         factor = max(1, round(converter / delivered)) if delivered else 1
+        board = self.board()
         return {
+            "board": board.name,
+            "board_rev": board.key,
             "hw_model": ctx.get("hw_model", "unknown"),
             "fw_version": ctx.get("fw_version", "unknown"),
+            "kernel": ctx.get("local,kernel", "unknown"),
+            "firmware_family": boards.firmware_family(ctx.get("local,kernel")),
+            "serial": ctx.get("hw_serial", ""),
             "uri": self.uri,
             "rx_lo_hz": self.rx_lo(),
             "converter_rate_hz": converter,
@@ -767,6 +945,9 @@ class Radio:
                 except Exception:
                     continue
             info["dds"] = dds
+            latch = self.tx_latch()
+            if latch is not None:
+                info["firmware_tx_disable_latch"] = latch
             try:
                 info["sample_gpio_enabled"] = (
                     self.read_dev(TX, "tx_sample_gpio_en").strip() not in ("0", ""))
@@ -855,8 +1036,38 @@ class Radio:
         ports = {"0": ("voltage0",), "1": ("voltage1",)}.get(str(channel),
                                                              ("voltage0", "voltage1"))
         for ch in ports:
-            self.write(PHY, ch, "hardwaregain", db, output=True)
-        return float(self.read(PHY, "voltage0", "hardwaregain", output=True).split()[0])
+            try:
+                self.write(PHY, ch, "hardwaregain", db, output=True)
+            except IiodError as exc:
+                # The firmware's own lockout (devkit patch 0016) refuses any
+                # write that would raise output. A bare errno says nothing
+                # about a switch somebody set on the board on purpose.
+                if db > TX_ATTEN_MAX_DB and self.tx_latch():
+                    raise ValueError(
+                        "the board's own transmit lockout is set (ad9361-phy "
+                        "tx_disable reads 1), so it refuses to raise TX output. "
+                        "Someone set it on the board deliberately; it is cleared "
+                        "there, as root (echo 0 > .../iio:device0/tx_disable), "
+                        "not from this server.") from exc
+                raise
+        # Read back the port that was asked for. Reading TX1's value after a
+        # TX2-only write reported TX1's attenuation as what TX2 had taken.
+        return float(self.read(PHY, ports[0], "hardwaregain", output=True).split()[0])
+
+    def tx_latch(self) -> bool | None:
+        """The firmware's transmit lockout: True set, False clear, None absent.
+
+        Devkit firmware has a latch in the driver (patch 0016) that, once set,
+        refuses every attenuation write that would raise output. Older builds
+        do not have the attribute at all.
+        """
+        dev = self.devices().get(PHY)
+        if dev is None or "tx_disable" not in dev.attrs:
+            return None
+        try:
+            return self.read_dev(PHY, "tx_disable").strip() not in ("0", "")
+        except Exception:
+            return None
 
     def check_tx_frequency(self, hz: float) -> None:
         bands = tx_bands()

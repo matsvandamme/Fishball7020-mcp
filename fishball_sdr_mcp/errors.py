@@ -72,8 +72,12 @@ def describe(exc: BaseException) -> str:
                         OSError)) and not isinstance(exc, IiodError):
         return (
             f"Cannot reach the radio at {_URI_HINT}. Check the board is powered, and "
-            f"that the name resolves - mDNS needs avahi on this machine. "
-            f"sdr_find_board looks for it and says what to set SDR_MCP_URI to; "
+            f"that the name resolves - a .local name needs mDNS on this machine "
+            f"(built in on macOS; avahi and nss-mdns on Linux), and a board that "
+            f"was renamed, say to fishball-r1 or fishball-r2, no longer answers "
+            f"to fishball.local. "
+            f"sdr_find_board looks for it - an R1 or an R2, under any name - and "
+            f"says what to set SDR_MCP_URI to; "
             f"ip:192.168.2.1 is the USB gadget, if a USB cable is attached and this "
             f"machine's USB network is up. "
             f"({type(exc).__name__}: {exc})")

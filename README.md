@@ -30,6 +30,9 @@ PlutoSky** software-defined radio (Zynq-7020 + AD9361). It turns the board into
 21 tools an assistant can use: tune it, sweep a band, measure a spectrum,
 capture IQ, engage the FPGA channel filter, and transmit.
 
+It drives both boards of the family, the **PlutoSky R1** and the **PlutoSky
+R2**, and works out which one answered: [two boards](#two-boards-plutosky-r1-and-r2).
+
 <sub>**New to any of that?** A *software-defined radio* is a receiver and
 transmitter whose behaviour is decided in software rather than by fixed
 circuitry — you tell it a frequency and it tunes there. *MCP* is a standard way
@@ -101,9 +104,48 @@ Note the venv records absolute paths. If you move this directory, delete
 
 Then ask for `sdr_get_status`. If the board answers, you're done.
 
-Not sure where your board is? `iio_attr -S` scans and prints it. The default is
-`ip:fishball.local`, the name the board announces on whichever link it is on:
-USB, your router, or a cable straight to your PC.
+Not sure where your board is? Ask for `sdr_find_board`, or run `iio_attr -S`.
+The default is `ip:fishball.local`, the name a board announces on whichever
+link it is on (USB, your router, or a cable straight to your PC) until you
+rename it.
+
+## Two boards: PlutoSky R1 and R2
+
+The server reads `hw_model` from the board and adapts. `sdr_get_status` says
+which board answered. Every tool works the same on both; these are the
+differences the server accounts for:
+
+| | PlutoSky R1 | PlutoSky R2 |
+|---|---|---|
+| Reports itself as | `FISH Ball PlutoSDR Rev.A (Z7020-AD9361)` | `FISH Ball PlutoSDR R2 (Z7020/AD9361)` |
+| Firmware | [fishball7020-fpga-devkit](https://github.com/matsvandamme/fishball7020-fpga-devkit), v2.x | [plutosky-r2-fpga-devkit](https://github.com/matsvandamme/plutosky-r2-fpga-devkit), v0.2 |
+| `JP5` pins 7/9/11/13 (`sdr_sample_gpio`) | **3.3 V**, nets `3V3_IO1`–`4`, ground on pin 2 or 20 | **1.8 V**, nets `EXT_IO3_P/N`, `EXT_IO5_P/N`, ground on pin 2, 22 or 24; **pin 1 is 5 V** |
+| Transmit power the safety gate assumes | about +19 dBm at full output (an estimate) | up to **+26.5 dBm** (assumed: the R2's output is unmeasured, and its TX-to-RX loop shows about 7.5 dB more gain than the R1's) |
+| `sdr_check_rf_setup` thresholds | measured on this board | the R1's, raised by 8 dB; a verdict near a threshold is uncertain |
+| Sample-locked outputs | tested | **not tested** |
+
+So on an R2 the gate refuses some transmits it allows on an R1: 2.4 GHz at
+−5 dB and full scale is +14 dBm on an R1 and is taken as +21.5 dBm, over the
+limit, on an R2. A board that is neither (a stock ADALM-Pluto, say) gets the
+R1's numbers with a note saying so.
+
+**With both boards on the network**, give them different names (the devkits'
+[networking page](https://github.com/matsvandamme/fishball7020-fpga-devkit/blob/main/docs/networking.md)
+says how), ask for `sdr_find_board`, and point the server at one of them:
+
+```bash
+# run from: the Fishball7020-mcp folder
+claude mcp add -s user fishball-r2 -e SDR_MCP_URI=ip:fishball-r2.local -- \
+    "$PWD/.venv/bin/fishball-sdr-mcp"
+```
+
+One server talks to one board. Register it twice, under two names and two
+URIs, to have both at once. The USB address `192.168.2.1` is the same on every
+board, so it cannot tell two of them apart.
+
+The Linux numbers of the four header pins depend on the kernel, not the board:
+584–587 on the 6.12 kernel of current releases, 978–981 on the 5.15 factory
+kernel. `sdr_sample_gpio` reports the ones for the kernel that is running.
 
 ## Working on this server
 
@@ -208,7 +250,7 @@ measured, not assumed — see [Notes from the hardware](#notes-from-the-hardware
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `SDR_MCP_URI` | `ip:fishball.local` | Where the board is. A name, not an address, so it survives DHCP moving the board |
+| `SDR_MCP_URI` | `ip:fishball.local` | Where the board is: an R1 or an R2. A name, not an address, so it survives DHCP moving the board. A renamed board needs its own name here, e.g. `ip:fishball-r2.local` |
 | `SDR_MCP_TIMEOUT` | `10` | Socket timeout, seconds |
 | `SDR_MCP_CAPTURE_DIR` | `~/.cache/fishball-sdr` | Where `sdr_capture_iq` writes its `.sigmf-data` / `.sigmf-meta` pair |
 | `SDR_MCP_ALLOW_TX` | unset (**permitted**) | Set to `0` to forbid transmitting |
@@ -220,8 +262,10 @@ measured, not assumed — see [Notes from the hardware](#notes-from-the-hardware
 gadget. A board plugged into a router has a second, different address on `eth0`,
 and you do not have to know it — the board advertises itself over mDNS, so
 `ip:fishball.local` works as a URI and keeps working when the address
-changes. (`fishball` is the devkit's default hostname; a board on an
-unpatched rootfs still answers to `pluto.local`.)
+changes. (`fishball` is both devkits' default hostname; a board on an
+unpatched rootfs still answers to `pluto.local`.) `sdr_find_board` asks the
+network which hosts announce an IIO service, so it also finds a board that was
+renamed, and it lists each board once with every address that reaches it.
 
 **A board cabled straight to your PC** has no router to give it an address:
 let the PC serve DHCP (NetworkManager's shared mode), as in the devkit's
@@ -250,8 +294,9 @@ like it works and does not.
 owner asked for it available without ceremony, so the switch is now the other
 way round — set `SDR_MCP_ALLOW_TX=0` to turn it off.
 
-That puts the responsibility on you rather than on a flag. This board reaches
-about **+19 dBm** (roughly 80 milliwatts) and tunes the FM broadcast band, where
+That puts the responsibility on you rather than on a flag. An R1 reaches
+about **+19 dBm** (roughly 80 milliwatts; an R2's output is unmeasured and is
+taken as up to +26.5 dBm) and both tune the FM broadcast band, where
 transmitting without a licence is illegal in most countries. Two consequences
 worth internalising before the first call:
 
@@ -308,8 +353,10 @@ radio, the server checks two things in code:
   what is in the file.
 - **Power.** The estimated output must stay under that band's legal limit:
   +10 dBm at 433 MHz, +14 dBm at 868 MHz and 5.8 GHz, +20 dBm at 2.4 GHz. The
-  estimate is +19 dBm at full output, less the attenuation and the amplitude
-  (`scale`). It is not a measurement, and an antenna's gain is not in it.
+  estimate is +19 dBm at full output on an R1, less the attenuation and the
+  amplitude (`scale`). It is not a measurement, and an antenna's gain is not in
+  it. On an R2 the gate uses +26.5 dBm instead, an assumed upper bound, and
+  says so in its replies.
 
 A transmit that fails either check is **refused**, with the reason. You then
 have two ways on:

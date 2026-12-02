@@ -4,6 +4,38 @@ Enough to write correct tools against. The companion repository
 `fishball7020-fpga-devkit` carries the full reference; this is the subset a
 server author keeps needing, with the figures measured on real hardware.
 
+## Two boards answer this server: PlutoSky R1 and R2
+
+Same AD9361, same IIO device and channel names, same transmit-mute firmware,
+so no tool branches on the board to tune, capture or transmit. `boards.py`
+holds what does differ, keyed on `hw_model` from the IIO context:
+
+| | R1 | R2 |
+|---|---|---|
+| `hw_model` | `FISH Ball PlutoSDR Rev.A (Z7020-AD9361)` | `FISH Ball PlutoSDR R2 (Z7020/AD9361)` |
+| JP5 pins 7/9/11/13 | 3.3 V, `3V3_IO1`–`4`, balls V10 U9 U10 T9, ground 2/20 | 1.8 V, `EXT_IO3_P/N` `EXT_IO5_P/N`, balls M19–M22, ground 2/22/24, **pin 1 is 5 V** |
+| Full-scale output the gate assumes | +19 dBm (estimate) | +26.5 dBm (assumed bound) |
+| Probe leak ceilings | measured (2026-09-19) | the R1's + 8 dB, unmeasured |
+| Sample-locked outputs | tested | untested |
+
+The R2's numbers come from one observation: the devkit self-test's loopback
+(TX1 to RX1 through 30 dB, TX2 to RX2 through 20 dB, 2026-11-21) showed about
+7.5 dB more loop gain than the R1 model expects, the same on both channels.
+Whether that is in the transmitter or the receiver is not known, so the gate
+books all of it to the transmitter. Never write that the R2's power was
+measured, and replace these assumptions when someone meters it.
+
+Checked on an R2 running v0.2 (2026-12-02): status, device list, board health,
+spectrum, board search, the header table, the transmit state and the gate's
+refusals. Nothing was transmitted on the R2 through this server. An R1 on
+v2.4 has not been run against this version.
+
+Other things that are the same on both: IIOD 0.26 (`VERSION` answers
+`0.26.v0.26` on a bare line, with no length prefix, unlike every other reply),
+the `tx_disable` latch on `ad9361-phy` (devkit patch 0016; set, the board
+refuses every write that raises TX output and `set_tx_gain` says so), and
+`tx_temp_limit`.
+
 ## The receive port is the fragile end, and this board has a PA
 
 The AD9361's RX input is rated to about **+2.5 dBm**. This board ships in a
